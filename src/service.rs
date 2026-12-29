@@ -90,6 +90,15 @@ pub fn run(exe_dir: PathBuf) {
                     let txt = status_text(&st);
                     let _ = s.write_all(txt.as_bytes());
                 }
+                "logs" => {
+                    let mut out = String::new();
+                    for l in recent_logs() {
+                        out.push_str("log=");
+                        out.push_str(&l.replace('\n', " "));
+                        out.push('\n');
+                    }
+                    let _ = s.write_all(out.as_bytes());
+                }
                 "reload" => {
                     let msg = reload(&st, &cp);
                     let _ = s.write_all(format!("ok\n{msg}\n").as_bytes());

@@ -61,13 +61,21 @@ fn main() -> eframe::Result {
         .map(PathBuf::from)
         .unwrap_or_else(|| config_path(&exe_dir));
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 700.0])
-            .with_min_inner_size([480.0, 540.0])
-            .with_title("声桥 SoundBridge"),
-        ..Default::default()
-    };
+    let mut vb = egui::ViewportBuilder::default()
+        .with_inner_size([560.0, 700.0])
+        .with_min_inner_size([480.0, 540.0])
+        .with_title("声桥 SoundBridge");
+    // 窗口标题栏 / 任务栏图标：用内嵌的新图标，替代 eframe 默认图标
+    if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon256.png")) {
+        let rgba = img.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        vb = vb.with_icon(Arc::new(egui::IconData {
+            rgba: rgba.into_raw(),
+            width: w,
+            height: h,
+        }));
+    }
+    let options = eframe::NativeOptions { viewport: vb, ..Default::default() };
     eframe::run_native(
         "声桥 SoundBridge",
         options,
@@ -112,11 +120,31 @@ fn query_status() -> Option<SvcStatus> {
     service::ctrl_send("status").map(|t| parse_status(&t))
 }
 
+/// 单独拉取后台服务的完整日志（内存环形缓冲，最近约 200 行）
+fn query_logs() -> Vec<String> {
+    service::ctrl_send("logs")
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| l.strip_prefix("log="))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ───────────────────────────── 界面状态 ─────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Log,
+    Settings,
+}
 
 struct App {
     cfg_path: PathBuf,
     exe_path: PathBuf,
+    prefs_path: PathBuf,
     draft: Config,
     status: Option<SvcStatus>,
     render_devs: Vec<String>,
@@ -127,13 +155,10 @@ struct App {
     disp_rx: f32,
     last_poll: Instant,
     last_spawn: Instant,
-    log_open: bool,
-    tray: Option<tray_icon::TrayIcon>,
-    tray_show: tray_icon::menu::MenuItem,
-    tray_quit: tray_icon::menu::MenuItem,
-    tray_click_show: Arc<AtomicBool>,
-    hidden: bool,
-    settings_open: bool,
+    page: Page,
+    logs: Vec<String>,
+    last_logs: Instant,
+    ui_scale: f32,
     confirm_uninstall: bool,
     sponsor_open: bool,
     icon_tex: Option<egui::TextureHandle>,
@@ -145,9 +170,23 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg_path: PathBuf) -> Self {
         setup_theme(&cc.egui_ctx);
         let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("AudioBridge.exe"));
+        let prefs_path = exe_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("prefs.txt");
+        let ui_scale = load_scale(&prefs_path);
+        cc.egui_ctx.set_zoom_factor(ui_scale);
+        // 调试/截图用：可用环境变量直接打开指定页面，平时为空即主页
+        let start_page = match std::env::var("SOUNDBRIDGE_START_PAGE").as_deref() {
+            Ok("log") => Page::Log,
+            Ok("settings") => Page::Settings,
+            _ => Page::Main,
+        };
         let mut app = App {
             cfg_path,
             exe_path,
+            prefs_path,
             draft: Config::default(),
             status: None,
             render_devs: Vec::new(),
@@ -158,13 +197,10 @@ impl App {
             disp_rx: 0.0,
             last_poll: Instant::now() - Duration::from_secs(10),
             last_spawn: Instant::now() - Duration::from_secs(10),
-            log_open: false,
-            tray: None,
-            tray_show: tray_icon::menu::MenuItem::new("打开设置", true, None),
-            tray_quit: tray_icon::menu::MenuItem::new("退出（停止声音互通）", true, None),
-            tray_click_show: Arc::new(AtomicBool::new(false)),
-            hidden: false,
-            settings_open: false,
+            page: start_page,
+            logs: Vec::new(),
+            last_logs: Instant::now() - Duration::from_secs(10),
+            ui_scale,
             confirm_uninstall: false,
             sponsor_open: false,
             icon_tex: load_tex(&cc.egui_ctx, "icon", include_bytes!("../assets/icon256.png"), 96, 96),
@@ -278,12 +314,17 @@ impl eframe::App for App {
                 self.last_spawn = Instant::now();
             }
         }
+        // 日志页：单独拉取完整日志（状态接口只带最近 8 行）
+        if self.page == Page::Log && self.last_logs.elapsed() >= Duration::from_millis(400) {
+            self.last_logs = Instant::now();
+            self.logs = query_logs();
+        }
 
         let snap = match &self.status {
             None => Snap {
                 status_txt: "服务未运行",
                 status_col: DANGER,
-                fatal: Some("后台服务没有运行，稍等会自动拉起；也可以点“保存并应用”".into()),
+                fatal: Some("后台服务没有运行，稍等会自动拉起；也可以在设置页点“重启后台服务”".into()),
                 tx: 0.0,
                 rx: 0.0,
                 tx_pkts: 0,
@@ -314,14 +355,14 @@ impl eframe::App for App {
         self.disp_tx = self.disp_tx * 0.72 + rms_to_level(snap.tx) * 0.28;
         self.disp_rx = self.disp_rx * 0.72 + rms_to_level(snap.rx) * 0.28;
 
-        let is_laptop = self.draft.role == "laptop";
-
-        // Ctrl+S 快捷保存
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+        // Ctrl+S 快捷保存（仅在主页面）
+        if self.page == Page::Main && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             self.apply();
         }
 
-        // ───── 底部固定操作栏（保存按钮始终可见） ─────
+        let page = self.page;
+
+        // ───── 底部固定操作栏 ─────
         egui::TopBottomPanel::bottom("actions")
             .frame(Frame::none().fill(BG))
             .show(ctx, |ui| {
@@ -335,70 +376,102 @@ impl eframe::App for App {
                     ui.add_space(pad);
                     ui.vertical(|ui| {
                         ui.set_width((avail - pad * 2.0).max(320.0));
-                        // 主操作区：只保留一个主按钮 + 一个次按钮，信息层级更清楚
-                        ui.horizontal(|ui| {
-                            let save = egui::Button::new(RichText::new("保存并应用").size(15.0).strong().color(Color32::WHITE))
-                                .fill(ACCENT)
-                                .rounding(Rounding::same(11.0))
-                                .min_size(egui::vec2(160.0, 42.0));
-                            if ui.add(save).on_hover_text("Ctrl+S").clicked() {
-                                self.apply();
-                            }
-                            ui.add_space(4.0);
-                            let refresh = egui::Button::new(RichText::new("重新检测设备").size(13.5).color(TEXT))
-                                .fill(INNER)
-                                .rounding(Rounding::same(11.0))
-                                .min_size(egui::vec2(118.0, 42.0));
-                            if ui.add(refresh).clicked() {
-                                self.refresh_devices();
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("  设置  ").size(13.0).color(MUTED))
+                        match page {
+                            Page::Main => {
+                                // 主操作区：一个主按钮 + 一个次按钮，信息层级清楚
+                                ui.horizontal(|ui| {
+                                    let save = egui::Button::new(
+                                        RichText::new("保存并应用").size(15.0).strong().color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT)
+                                    .rounding(Rounding::same(11.0))
+                                    .min_size(egui::vec2(160.0, 42.0));
+                                    if ui.add(save).on_hover_text("Ctrl+S").clicked() {
+                                        self.apply();
+                                    }
+                                    ui.add_space(4.0);
+                                    let refresh = egui::Button::new(RichText::new("重新检测设备").size(13.5).color(TEXT))
+                                        .fill(INNER)
+                                        .rounding(Rounding::same(11.0))
+                                        .min_size(egui::vec2(118.0, 42.0));
+                                    if ui.add(refresh).clicked() {
+                                        self.refresh_devices();
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new("  设置  ").size(13.0).color(MUTED))
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .rounding(Rounding::same(8.0)),
+                                            )
+                                            .on_hover_text("界面缩放、开机自启、后台服务、卸载")
+                                            .clicked()
+                                        {
+                                            self.page = Page::Settings;
+                                        }
+                                    });
+                                });
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("运行日志").size(12.5).color(MUTED))
+                                                .fill(Color32::TRANSPARENT)
+                                                .rounding(Rounding::same(8.0)),
+                                        )
+                                        .on_hover_text("在独立页面查看完整运行日志")
+                                        .clicked()
+                                    {
+                                        self.logs = query_logs();
+                                        self.last_logs = Instant::now();
+                                        self.page = Page::Log;
+                                    }
+                                    ui.add_space(2.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("赞赏作者").size(12.5).color(Color32::from_rgb(214, 126, 44)),
+                                            )
                                             .fill(Color32::TRANSPARENT)
                                             .rounding(Rounding::same(8.0)),
-                                    )
-                                    .on_hover_text("开机自启、停止后台服务、卸载")
-                                    .clicked()
-                                {
-                                    self.settings_open = true;
-                                }
-                            });
-                        });
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            let log_lbl = if self.log_open { "收起运行日志" } else { "运行日志" };
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(log_lbl).size(12.5).color(MUTED))
-                                        .fill(Color32::TRANSPARENT)
-                                        .rounding(Rounding::same(8.0)),
-                                )
-                                .clicked()
-                            {
-                                self.log_open = !self.log_open;
+                                        )
+                                        .clicked()
+                                    {
+                                        self.sponsor_open = !self.sponsor_open;
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let st = match &self.status {
+                                            Some(s) if s.connected => "声音互通运行中",
+                                            Some(_) => "后台服务运行中",
+                                            None => "后台服务未运行",
+                                        };
+                                        ui.label(RichText::new(st).size(11.5).color(DIM));
+                                    });
+                                });
                             }
-                            ui.add_space(2.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("赞赏作者").size(12.5).color(Color32::from_rgb(214, 126, 44)))
-                                        .fill(Color32::TRANSPARENT)
-                                        .rounding(Rounding::same(8.0)),
-                                )
-                                .clicked()
-                            {
-                                self.sponsor_open = !self.sponsor_open;
+                            Page::Log | Page::Settings => {
+                                ui.horizontal(|ui| {
+                                    let back = egui::Button::new(RichText::new("← 返回").size(13.5).color(TEXT))
+                                        .fill(INNER)
+                                        .rounding(Rounding::same(10.0))
+                                        .min_size(egui::vec2(92.0, 38.0));
+                                    if ui.add(back).clicked() {
+                                        self.page = Page::Main;
+                                    }
+                                    let title = if page == Page::Log { "运行日志" } else { "设置" };
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let st = match &self.status {
+                                            Some(s) if s.connected => "声音互通运行中",
+                                            Some(_) => "后台服务运行中",
+                                            None => "后台服务未运行",
+                                        };
+                                        ui.label(RichText::new(st).size(11.5).color(DIM));
+                                    });
+                                });
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let st = match &self.status {
-                                    Some(s) if s.connected => "声音互通运行中",
-                                    Some(_) => "后台服务运行中",
-                                    None => "后台服务未运行",
-                                };
-                                ui.label(RichText::new(st).size(11.5).color(DIM));
-                            });
-                        });
+                        }
                     });
                 });
                 ui.add_space(8.0);
@@ -406,169 +479,23 @@ impl eframe::App for App {
 
         // ───── 可滚动内容区 ─────
         egui::CentralPanel::default().frame(Frame::none().fill(BG)).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let avail = ui.available_width();
-                let pad = ((avail - 500.0) * 0.5).max(18.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(pad);
-                    ui.vertical(|ui| {
-                        ui.set_width((avail - pad * 2.0).max(320.0));
-                        ui.add_space(16.0);
-
-                        // ───── 头图 ─────
-                        hero(ui, snap.status_txt, snap.status_col, self.icon_tex.as_ref());
-
-                        if let Some(msg) = &snap.fatal {
-                            ui.add_space(12.0);
-                            banner(ui, msg, true);
-                        }
-                        if let Some((msg, err, t)) = &self.toast {
-                            if t.elapsed() < Duration::from_secs(4) {
-                                ui.add_space(12.0);
-                                banner(ui, msg, *err);
-                            }
-                        }
-
-                        // ───── 实时状态 ─────
-                        ui.add_space(12.0);
-                        card(ui, |ui| {
-                            section_title(ui, "实时状态");
-                            ui.add_space(12.0);
-                            let (lbl_a, val_a, disp_a, pkts_a) = if is_laptop {
-                                ("笔记本声音 → 台式机音箱", snap.tx, self.disp_tx, snap.tx_pkts)
-                            } else {
-                                ("笔记本声音 → 本地音箱", snap.rx, self.disp_rx, snap.rx_pkts)
-                            };
-                            let (lbl_b, val_b, disp_b, pkts_b) = if is_laptop {
-                                ("台式机麦克风 → 本机麦克风", snap.rx, self.disp_rx, snap.rx_pkts)
-                            } else {
-                                ("本地麦克风 → 笔记本", snap.tx, self.disp_tx, snap.tx_pkts)
-                            };
-                            meter_row(ui, lbl_a, val_a, disp_a, pkts_a);
-                            ui.add_space(14.0);
-                            meter_row(ui, lbl_b, val_b, disp_b, pkts_b);
-                        });
-
-                        // ───── 本机角色 ─────
-                        ui.add_space(12.0);
-                        card(ui, |ui| {
-                            section_title(ui, "本机角色");
-                            ui.add_space(12.0);
-                            let gap = 12.0;
-                            let w = (ui.available_width() - gap) / 2.0;
-                            ui.horizontal_top(|ui| {
-                                if role_tile(
-                                    ui,
-                                    w,
-                                    self.draft.role == "laptop",
-                                    "笔记本",
-                                    "声卡不可用，播放和麦克风都走台式机",
-                                ) {
-                                    self.draft.role = "laptop".into();
-                                }
-                                ui.add_space(gap - ui.spacing().item_spacing.x);
-                                if role_tile(
-                                    ui,
-                                    w,
-                                    self.draft.role == "desktop",
-                                    "台式机",
-                                    "提供麦克风和音箱，播放笔记本的声音",
-                                ) {
-                                    self.draft.role = "desktop".into();
-                                }
-                            });
-                            ui.add_space(10.0);
-                            ui.label(RichText::new("切换角色后请在下方选好对应设备，再点“保存并应用”。").size(12.0).color(DIM));
-                        });
-
-                        // ───── 网络连接 ─────
-                        ui.add_space(12.0);
-                        card(ui, |ui| {
-                            section_title(ui, "网络连接");
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("本机 IP").size(13.0).color(MUTED));
-                                ui.label(RichText::new(local_ip()).size(13.5).monospace().strong().color(TEXT));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let btn = egui::Button::new(RichText::new("自动配对对方").size(12.5).color(ACCENT))
-                                        .fill(ACCENT_DIM)
-                                        .rounding(Rounding::same(9.0));
-                                    if ui.add(btn).on_hover_text("在同一个 WiFi 下搜索另一台开着声桥的电脑").clicked() {
-                                        if let Some(ip) = discover_peer() {
-                                            self.draft.peer = ip;
-                                            self.set_toast("已找到对方电脑，已填入对方 IP，点“保存并应用”生效", false);
-                                        } else {
-                                            self.set_toast("没找到对方电脑：确认两台电脑连的同一个 WiFi，且对方声桥在运行", true);
-                                        }
-                                    }
-                                });
-                            });
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                let total = ui.available_width();
-                                let ip_w = total * 0.62;
-                                ui.vertical(|ui| {
-                                    ui.set_width(ip_w);
-                                    field_label(ui, "对端电脑 IP", "两台电脑填对方的 IP");
-                                    ui.add_space(6.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.draft.peer)
-                                            .hint_text("例如 192.168.1.100")
-                                            .desired_width(ip_w)
-                                            .font(FontId::new(14.5, FontFamily::Monospace)),
-                                    );
-                                });
-                                ui.add_space(14.0);
-                                ui.vertical(|ui| {
-                                    field_label(ui, "端口", "保持默认即可");
-                                    ui.add_space(6.0);
-                                    ui.add(egui::DragValue::new(&mut self.draft.port).range(1024..=65535).speed(1));
-                                });
-                            });
-                        });
-
-                        // ───── 音频设备 ─────
-                        ui.add_space(12.0);
-                        card(ui, |ui| {
-                            section_title(ui, "音频设备");
-                            ui.add_space(12.0);
-                            if is_laptop {
-                                field_label(ui, "系统声音来源", "采集电脑正在播放的声音（选默认播放设备）");
-                                ui.add_space(6.0);
-                                device_combo(ui, "loopback", &mut self.draft.loopback_device, &self.render_devs);
-                                ui.add_space(12.0);
-                                field_label(ui, "麦克风输出通道", "把台式机麦克风送进系统的虚拟输入（选 CABLE Input）");
-                                ui.add_space(6.0);
-                                device_combo(ui, "mic_render", &mut self.draft.mic_render_device, &self.render_devs);
-                            } else {
-                                field_label(ui, "物理麦克风", "插在台式机上的麦克风");
-                                ui.add_space(6.0);
-                                device_combo(ui, "mic_capture", &mut self.draft.mic_capture_device, &self.capture_devs);
-                                ui.add_space(12.0);
-                                field_label(ui, "扬声器", "用来播放笔记本声音的音箱");
-                                ui.add_space(6.0);
-                                device_combo(ui, "speaker", &mut self.draft.speaker_device, &self.render_devs);
-                            }
-                        });
-
-                        // ───── 运行日志（展开时） ─────
-                        if self.log_open {
-                            ui.add_space(12.0);
-                            card(ui, |ui| {
-                                section_title(ui, "运行日志");
-                                ui.add_space(10.0);
-                                if snap.logs.is_empty() {
-                                    ui.label(RichText::new("暂无日志").size(12.0).color(DIM));
-                                }
-                                for l in &snap.logs {
-                                    ui.label(RichText::new(l).size(11.5).monospace().color(MUTED));
-                                }
-                            });
-                        }
-                        ui.add_space(14.0);
+            match page {
+                Page::Main => {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        main_page(self, ui, &snap);
                     });
-                });
-            });
+                }
+                Page::Log => {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        log_page(self, ui, ctx);
+                    });
+                }
+                Page::Settings => {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        settings_page(self, ui, ctx, &snap);
+                    });
+                }
+            }
         });
 
         // ───── 赞赏码（默认折叠，点击后弹出） ─────
@@ -603,94 +530,472 @@ impl eframe::App for App {
             }
         }
 
-        // ───── 设置窗口 ─────
-        if self.settings_open {
-            let mut st_open = true;
-            egui::Window::new("设置")
-                .open(&mut st_open)
-                .resizable(false)
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_width(340.0);
-                    ui.label(RichText::new("声桥 SoundBridge").size(16.0).strong().color(TEXT));
-                    ui.label(RichText::new("版本 0.3.1 · 两台 Windows 电脑音频互通").size(12.0).color(MUTED));
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("开机自动启动").size(13.0).color(TEXT));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let before = self.autostart;
-                            if toggle(ui, &mut self.autostart) {
-                                match write_autostart(&self.exe_path, self.autostart) {
-                                    Ok(()) => self.set_toast(
-                                        if self.autostart { "已开启开机自启" } else { "已关闭开机自启" },
-                                        false,
-                                    ),
-                                    Err(e) => {
-                                        self.autostart = before;
-                                        self.set_toast(format!("设置开机自启失败：{e}"), true);
-                                    }
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("关闭窗口只结束界面，后台服务继续传声音；系统托盘图标可随时重新打开或退出。").size(11.5).color(MUTED));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let quit = egui::Button::new(RichText::new("停止后台服务").size(12.5).color(DANGER))
-                            .fill(Color32::TRANSPARENT)
-                            .rounding(Rounding::same(8.0));
-                        if ui.add(quit).on_hover_text("完全退出：停止音频互通并移除托盘图标").clicked() {
-                            self.stop_service(ctx);
-                        }
-                    });
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("卸载").size(13.5).strong().color(DANGER));
-                    ui.label(RichText::new("停止声音互通、删除开机自启，并清理程序、配置和日志").size(11.5).color(MUTED));
-                    ui.add_space(8.0);
-                    if !self.confirm_uninstall {
-                        let b = egui::Button::new(RichText::new("卸载声桥").size(13.0).color(DANGER))
-                            .fill(Color32::from_rgb(253, 235, 233))
-                            .rounding(Rounding::same(9.0));
-                        if ui.add(b).clicked() {
-                            self.confirm_uninstall = true;
-                        }
-                    } else {
-                        ui.label(RichText::new("确定要卸载吗？卸载后需要重新安装才能恢复。").size(12.5).strong().color(TEXT));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let yes = egui::Button::new(RichText::new("确认卸载").size(13.0).strong().color(Color32::WHITE))
-                                .fill(DANGER)
-                                .rounding(Rounding::same(9.0));
-                            if ui.add(yes).clicked() {
-                                self.do_uninstall(ctx);
-                            }
-                            let no = egui::Button::new(RichText::new("取消").size(13.0).color(TEXT))
-                                .fill(INNER)
-                                .rounding(Rounding::same(9.0));
-                            if ui.add(no).clicked() {
-                                self.confirm_uninstall = false;
-                            }
-                        });
-                    }
-                });
-            if !st_open {
-                self.settings_open = false;
-            }
-        }
-
         // 窗口最小化时降低刷新频率，省 CPU / 电
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if minimized || self.hidden {
+        if minimized {
             ctx.request_repaint_after(Duration::from_millis(300));
         } else {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
 }
+
+/// 页面统一内容宽度（最大 500，两侧居中留白）
+fn content_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let avail = ui.available_width();
+    let pad = ((avail - 500.0) * 0.5).max(18.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_width((avail - pad * 2.0).max(320.0));
+            ui.add_space(16.0);
+            add(ui);
+            ui.add_space(14.0);
+        });
+    });
+}
+
+fn main_page(app: &mut App, ui: &mut egui::Ui, snap: &Snap) {
+    let is_laptop = app.draft.role == "laptop";
+    content_column(ui, |ui| {
+        // ───── 头图 ─────
+        hero(ui, snap.status_txt, snap.status_col, app.icon_tex.as_ref());
+
+        if let Some(msg) = &snap.fatal {
+            ui.add_space(12.0);
+            banner(ui, msg, true);
+        }
+        if let Some((msg, err, t)) = &app.toast {
+            if t.elapsed() < Duration::from_secs(4) {
+                ui.add_space(12.0);
+                banner(ui, msg, *err);
+            }
+        }
+
+        // ───── 实时状态 ─────
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, "实时状态");
+            ui.add_space(12.0);
+            let (lbl_a, val_a, disp_a, pkts_a) = if is_laptop {
+                ("笔记本声音 → 台式机音箱", snap.tx, app.disp_tx, snap.tx_pkts)
+            } else {
+                ("笔记本声音 → 本地音箱", snap.rx, app.disp_rx, snap.rx_pkts)
+            };
+            let (lbl_b, val_b, disp_b, pkts_b) = if is_laptop {
+                ("台式机麦克风 → 本机麦克风", snap.rx, app.disp_rx, snap.rx_pkts)
+            } else {
+                ("本地麦克风 → 笔记本", snap.tx, app.disp_tx, snap.tx_pkts)
+            };
+            meter_row(ui, lbl_a, val_a, disp_a, pkts_a);
+            ui.add_space(14.0);
+            meter_row(ui, lbl_b, val_b, disp_b, pkts_b);
+        });
+
+        // ───── 本机角色 ─────
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, "本机角色");
+            ui.add_space(12.0);
+            let gap = 12.0;
+            let w = (ui.available_width() - gap) / 2.0;
+            ui.horizontal_top(|ui| {
+                if role_tile(ui, w, app.draft.role == "laptop", "笔记本", "用虚拟声卡：声音走对方") {
+                    app.draft.role = "laptop".into();
+                }
+                ui.add_space(gap - ui.spacing().item_spacing.x);
+                if role_tile(ui, w, app.draft.role == "desktop", "台式机", "接实体设备：供麦克风和音箱") {
+                    app.draft.role = "desktop".into();
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("名字只是分工，不是限制电脑类型：任意两台 Windows 电脑都能配成一对。切换后选好对应设备，再点“保存并应用”。")
+                    .size(12.0)
+                    .color(DIM),
+            );
+        });
+
+        // ───── 网络连接 ─────
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, "网络连接");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("本机 IP").size(13.0).color(MUTED));
+                ui.label(RichText::new(local_ip()).size(13.5).monospace().strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = egui::Button::new(RichText::new("自动配对对方").size(12.5).color(ACCENT))
+                        .fill(ACCENT_DIM)
+                        .rounding(Rounding::same(9.0));
+                    if ui.add(btn).on_hover_text("在同一个 WiFi 下搜索另一台开着声桥的电脑").clicked() {
+                        if let Some(ip) = discover_peer() {
+                            app.draft.peer = ip;
+                            app.set_toast("已找到对方电脑，已填入对方 IP，点“保存并应用”生效", false);
+                        } else {
+                            app.set_toast("没找到对方电脑：确认两台电脑连的同一个 WiFi，且对方声桥在运行", true);
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let total = ui.available_width();
+                let ip_w = total * 0.62;
+                ui.vertical(|ui| {
+                    ui.set_width(ip_w);
+                    field_label(ui, "对端电脑 IP", "两台电脑填对方的 IP");
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.draft.peer)
+                            .hint_text("例如 192.168.1.100")
+                            .desired_width(ip_w)
+                            .font(FontId::new(14.5, FontFamily::Monospace)),
+                    );
+                });
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    field_label(ui, "端口", "保持默认即可");
+                    ui.add_space(6.0);
+                    ui.add(egui::DragValue::new(&mut app.draft.port).range(1024..=65535).speed(1));
+                });
+            });
+        });
+
+        // ───── 音频设备 ─────
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, "音频设备");
+            ui.add_space(12.0);
+            if is_laptop {
+                field_label(ui, "系统声音来源", "采集电脑正在播放的声音（选默认播放设备）");
+                ui.add_space(6.0);
+                device_combo(ui, "loopback", &mut app.draft.loopback_device, &app.render_devs);
+                ui.add_space(12.0);
+                field_label(ui, "麦克风输出通道", "把台式机麦克风送进系统的虚拟输入（选 CABLE Input）");
+                ui.add_space(6.0);
+                device_combo(ui, "mic_render", &mut app.draft.mic_render_device, &app.render_devs);
+            } else {
+                field_label(ui, "物理麦克风", "插在台式机上的麦克风");
+                ui.add_space(6.0);
+                device_combo(ui, "mic_capture", &mut app.draft.mic_capture_device, &app.capture_devs);
+                ui.add_space(12.0);
+                field_label(ui, "扬声器", "用来播放笔记本声音的音箱");
+                ui.add_space(6.0);
+                device_combo(ui, "speaker", &mut app.draft.speaker_device, &app.render_devs);
+            }
+        });
+    });
+}
+
+fn link_btn(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.5).color(ACCENT))
+            .fill(ACCENT_DIM)
+            .rounding(Rounding::same(9.0)),
+    )
+    .clicked()
+}
+
+fn soft_btn(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.5).color(TEXT))
+            .fill(INNER)
+            .rounding(Rounding::same(9.0)),
+    )
+    .clicked()
+}
+
+fn log_page(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lines = app.logs.len();
+    content_column(ui, |ui| {
+        if let Some((msg, err, t)) = &app.toast {
+            if t.elapsed() < Duration::from_secs(4) {
+                banner(ui, msg, *err);
+                ui.add_space(12.0);
+            }
+        }
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "后台服务日志");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if link_btn(ui, "刷新") {
+                        app.logs = query_logs();
+                        app.last_logs = Instant::now();
+                    }
+                    ui.add_space(4.0);
+                    if soft_btn(ui, "复制全部") {
+                        ctx.copy_text(app.logs.join("\n"));
+                        app.set_toast(format!("已复制 {lines} 行日志到剪贴板"), false);
+                    }
+                    ui.add_space(4.0);
+                    if soft_btn(ui, "打开日志文件夹") {
+                        open_folder(&app.exe_path);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "共 {lines} 行 · 后台服务内存里保留最近约 200 行，磁盘 bridge.log 超过 2MB 会自动清理；此页每 0.4 秒自动刷新"
+                ))
+                .size(11.5)
+                .color(DIM),
+            );
+            ui.add_space(10.0);
+            let (line_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(line_rect, Rounding::ZERO, BORDER);
+            ui.add_space(8.0);
+            if app.logs.is_empty() {
+                ui.add_space(12.0);
+                ui.label(RichText::new("暂无日志：后台服务可能刚启动，稍等片刻…").size(12.5).color(DIM));
+                ui.add_space(12.0);
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("log_scroll")
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for l in &app.logs {
+                            ui.label(RichText::new(l).size(11.5).monospace().color(MUTED));
+                        }
+                    });
+            }
+        });
+    });
+}
+
+fn settings_page(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context, snap: &Snap) {
+    content_column(ui, |ui| {
+        if let Some((msg, err, t)) = &app.toast {
+            if t.elapsed() < Duration::from_secs(4) {
+                banner(ui, msg, *err);
+                ui.add_space(12.0);
+            }
+        }
+
+        // ───── 外观 ─────
+        card(ui, |ui| {
+            section_title(ui, "外观");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("界面缩放").size(13.5).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for (label, v) in [("125%", 1.25_f32), ("110%", 1.10), ("100%", 1.0), ("90%", 0.90)] {
+                        let on = (app.ui_scale - v).abs() < 0.01;
+                        let btn = egui::Button::new(
+                            RichText::new(label).size(12.0).color(if on { Color32::WHITE } else { MUTED }),
+                        )
+                        .fill(if on { ACCENT } else { INNER })
+                        .rounding(Rounding::same(8.0))
+                        .min_size(egui::vec2(46.0, 28.0));
+                        if ui.add(btn).clicked() && !on {
+                            app.ui_scale = v;
+                            ctx.set_zoom_factor(v);
+                            save_scale(&app.prefs_path, v);
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("窗口默认 560×700，觉得字小或想一屏看更多可以调档，设置会被记住。").size(11.5).color(DIM));
+        });
+
+        // ───── 启动与后台服务 ─────
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, "启动与后台服务");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("开机自动启动").size(13.5).color(TEXT));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("登录 Windows 后自动在后台运行，不弹窗口").size(11.5).color(DIM));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let before = app.autostart;
+                    if toggle(ui, &mut app.autostart) {
+                        match write_autostart(&app.exe_path, app.autostart) {
+                            Ok(()) => app.set_toast(
+                                if app.autostart { "已开启开机自启：登录后自动在后台运行" } else { "已关闭开机自启" },
+                                false,
+                            ),
+                            Err(e) => {
+                                app.autostart = before;
+                                app.set_toast(format!("设置开机自启失败：{e}"), true);
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            let (line_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(line_rect, Rounding::ZERO, BORDER);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let dot_col = if app.status.is_some() { OK } else { DANGER };
+                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
+                let st_txt = if app.status.is_some() {
+                    "后台服务运行中 · 约 5MB 内存"
+                } else {
+                    "后台服务未运行"
+                };
+                ui.label(RichText::new(st_txt).size(13.0).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let quit = egui::Button::new(RichText::new("停止后台服务").size(12.5).color(DANGER))
+                        .fill(Color32::from_rgb(253, 235, 233))
+                        .rounding(Rounding::same(9.0));
+                    if ui.add(quit).on_hover_text("停止音频互通并移除托盘图标（本窗口保留）").clicked() {
+                        if service::ctrl_send("shutdown").is_some() {
+                            app.set_toast("后台服务已停止；需要时点“重启后台服务”", false);
+                            app.last_poll = Instant::now() - Duration::from_secs(10);
+                            app.status = None;
+                        } else {
+                            app.set_toast("后台服务本来就没在运行", false);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if soft_btn(ui, "重启后台服务") {
+                        let _ = service::ctrl_send("shutdown");
+                        std::thread::sleep(Duration::from_millis(350));
+                        service::spawn_service(&app.exe_path);
+                        app.last_spawn = Instant::now();
+                        std::thread::sleep(Duration::from_millis(500));
+                        app.last_poll = Instant::now() - Duration::from_secs(10);
+                        app.status = query_status();
+                        if app.status.is_some() {
+                            app.set_toast("后台服务已重启", false);
+                        } else {
+                            app.set_toast("后台服务启动失败，请稍后再试", true);
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("关闭窗口只结束界面，后台服务继续传声音；系统托盘图标可随时重新打开或退出。").size(11.5).color(DIM));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if soft_btn(ui, "打开数据文件夹") {
+                    open_folder(&app.exe_path);
+                }
+                ui.add_space(4.0);
+                if soft_btn(ui, "查看运行日志") {
+                    app.logs = query_logs();
+                    app.last_logs = Instant::now();
+                    app.page = Page::Log;
+                }
+            });
+        });
+
+        // ───── 关于 ─────
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, "关于");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if let Some(t) = &app.icon_tex {
+                    ui.add(egui::Image::new((t.id(), egui::vec2(46.0, 46.0))));
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("声桥 SoundBridge").size(15.0).strong().color(TEXT));
+                    ui.add_space(2.0);
+                    let st = match &app.status {
+                        Some(s) if s.engine && s.connected => "已连接",
+                        Some(s) if s.engine => "等待对端",
+                        Some(_) => "未启动",
+                        None => "服务未运行",
+                    };
+                    let _ = st;
+                    ui.label(RichText::new("版本 0.3.2 · 两台 Windows 电脑音频互通 · MIT 开源").size(12.0).color(MUTED));
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if soft_btn(ui, "打开项目主页") {
+                    open_url("https://github.com/qShan1/SoundBridge");
+                }
+                ui.add_space(4.0);
+                if soft_btn(ui, "赞赏作者") {
+                    app.sponsor_open = !app.sponsor_open;
+                }
+            });
+        });
+
+        // ───── 卸载 ─────
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, "卸载");
+            ui.add_space(10.0);
+            ui.label(RichText::new("停止声音互通、删除开机自启，并清理程序、配置、日志和托盘图标。虚拟声卡驱动需自行在系统里卸载。").size(12.0).color(MUTED));
+            ui.add_space(10.0);
+            let _ = snap;
+            if !app.confirm_uninstall {
+                let b = egui::Button::new(RichText::new("卸载声桥").size(13.0).color(DANGER))
+                    .fill(Color32::from_rgb(253, 235, 233))
+                    .rounding(Rounding::same(9.0))
+                    .min_size(egui::vec2(110.0, 34.0));
+                if ui.add(b).clicked() {
+                    app.confirm_uninstall = true;
+                }
+            } else {
+                ui.label(RichText::new("确定要卸载吗？卸载后需要重新安装才能恢复。").size(12.5).strong().color(TEXT));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let yes = egui::Button::new(RichText::new("确认卸载").size(13.0).strong().color(Color32::WHITE))
+                        .fill(DANGER)
+                        .rounding(Rounding::same(9.0))
+                        .min_size(egui::vec2(90.0, 32.0));
+                    if ui.add(yes).clicked() {
+                        app.do_uninstall(ctx);
+                    }
+                    ui.add_space(4.0);
+                    let no = egui::Button::new(RichText::new("取消").size(13.0).color(TEXT))
+                        .fill(INNER)
+                        .rounding(Rounding::same(9.0))
+                        .min_size(egui::vec2(70.0, 32.0));
+                    if ui.add(no).clicked() {
+                        app.confirm_uninstall = false;
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn open_folder(exe_path: &Path) {
+    let dir = exe_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+}
+
+fn open_url(url: &str) {
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+}
+
+fn load_scale(prefs: &Path) -> f32 {
+    let v = std::fs::read_to_string(prefs)
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                l.split_once('=')
+                    .filter(|(k, _)| k.trim() == "ui_scale")
+                    .and_then(|(_, v)| v.trim().parse::<f32>().ok())
+            })
+        })
+        .unwrap_or(1.0);
+    v.clamp(0.85, 1.35)
+}
+
+fn save_scale(prefs: &Path, v: f32) {
+    let _ = std::fs::write(prefs, format!("ui_scale = {v}\n"));
+}
+
 // ───────────────────────────── 视觉组件 ─────────────────────────────
 
 fn hero(ui: &mut egui::Ui, status_txt: &str, status_col: Color32, icon_tex: Option<&egui::TextureHandle>) {
